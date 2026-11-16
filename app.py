@@ -399,6 +399,16 @@ def preprocess_crop(image: Image.Image, box: tuple[int, int, int, int], invert: 
     return crop.filter(ImageFilter.SHARPEN)
 
 
+def preprocess_pdf_page(image: Image.Image) -> Image.Image:
+    """Light treatment for PDF pages, sized for Streamlit Cloud's limited CPU."""
+    page = image.convert("L")
+    if page.width > 1250:
+        scale = 1250 / page.width
+        page = page.resize((1250, int(page.height * scale)), Image.Resampling.LANCZOS)
+    page = ImageOps.autocontrast(page, cutoff=1)
+    return ImageEnhance.Contrast(page).enhance(1.2)
+
+
 @st.cache_resource(show_spinner=False)
 def get_tesseract():
     """Locate the Tesseract executable without depending on pytesseract."""
@@ -443,11 +453,19 @@ def get_tesseract():
     return executable, language
 
 
-def ocr_image(image: Image.Image, psm: int = 6, whitelist: str | None = None) -> str:
+def ocr_image(
+    image: Image.Image,
+    psm: int = 6,
+    whitelist: str | None = None,
+    fast_language: bool = False,
+    timeout_seconds: int = 25,
+) -> str:
     import subprocess
 
     try:
         executable, language = get_tesseract()
+        if fast_language and "eng" in language.split("+"):
+            language = "eng"
         command = [executable, "stdin", "stdout", "-l", language, "--oem", "3", "--psm", str(psm)]
         if whitelist:
             command.extend(["-c", f"tessedit_char_whitelist={whitelist}"])
@@ -457,7 +475,7 @@ def ocr_image(image: Image.Image, psm: int = 6, whitelist: str | None = None) ->
             command,
             input=buffer.getvalue(),
             capture_output=True,
-            timeout=25,
+            timeout=timeout_seconds,
             check=False,
         )
         if result.returncode != 0:
@@ -465,7 +483,7 @@ def ocr_image(image: Image.Image, psm: int = 6, whitelist: str | None = None) ->
             raise RuntimeError(f"Tesseract retornou erro: {detail[-1] if detail else result.returncode}")
         return result.stdout.decode("utf-8", errors="replace")
     except subprocess.TimeoutExpired as exc:
-        raise RuntimeError("Tempo limite de 25 segundos excedido durante o OCR.") from exc
+        raise RuntimeError(f"Tempo limite de {timeout_seconds} segundos excedido durante o OCR.") from exc
     except RuntimeError:
         raise
     except Exception as exc:
@@ -601,9 +619,16 @@ def extract_pdf_text(raw: bytes) -> tuple[str, str]:
                 continue
             # OCR only image-only pages instead of reprocessing the whole PDF.
             used_ocr = True
-            pix = page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0), alpha=False)
+            pix = page.get_pixmap(matrix=fitz.Matrix(1.6, 1.6), colorspace=fitz.csGRAY, alpha=False)
             image = Image.open(io.BytesIO(pix.tobytes("png")))
-            pages.append(ocr_image(preprocess_image(image), psm=6))
+            pages.append(
+                ocr_image(
+                    preprocess_pdf_page(image),
+                    psm=6,
+                    fast_language=True,
+                    timeout_seconds=45,
+                )
+            )
     finally:
         doc.close()
     return "\n".join(pages), "OCR do PDF" if used_ocr else "Texto do PDF"
