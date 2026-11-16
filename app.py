@@ -520,21 +520,47 @@ def extract_bb(raw: bytes, filename: str, accounts: pd.DataFrame) -> list[dict[s
     return [result_row(account, filename, "Banco do Brasil", saldo, "Leitura concluída", "Alta" if exact else "Média")]
 
 
+@st.cache_data(show_spinner=False, max_entries=12)
 def extract_pdf_text(raw: bytes) -> tuple[str, str]:
+    """Fast text extraction, with bounded OCR for scanned bank statements.
+
+    PDF pages are rasterized at ~150 dpi rather than 2.4x (~173 dpi), and
+    are passed directly to Tesseract without PNG encoding or extra resizing.
+    """
     try:
         import fitz
-        doc = fitz.open(stream=raw, filetype="pdf")
+        import pytesseract
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        with fitz.open(stream=raw, filetype="pdf") as doc:
+            direct = "\n".join(page.get_text("text", sort=True) for page in doc)
+            if len(re.sub(r"\s", "", direct)) >= 100:
+                return direct, "Texto do PDF"
+            if len(doc) > 25:
+                raise RuntimeError("PDF digitalizado com mais de 25 páginas. Divida o documento.")
+            # Rendering is quick and performed before parallel OCR. Keep page order.
+            images = []
+            for page in doc:
+                pix = page.get_pixmap(matrix=fitz.Matrix(1.7, 1.7), colorspace=fitz.csGRAY, alpha=False)
+                images.append(Image.frombytes("L", (pix.width, pix.height), pix.samples))
+        def read_page(item):
+            index, image = item
+            # English model also recognizes digits and Portuguese bank labels.
+            # PSM 6 is suited to the statement's aligned, monospaced blocks.
+            text = pytesseract.image_to_string(
+                image, lang="eng", config="--oem 3 --psm 6", timeout=18
+            )
+            return index, text
+        pages = [""] * len(images)
+        with ThreadPoolExecutor(max_workers=min(2, len(images))) as pool:
+            futures = [pool.submit(read_page, pair) for pair in enumerate(images)]
+            for future in as_completed(futures):
+                index, value = future.result()
+                pages[index] = value
+        return "\n".join(pages), "OCR rápido do PDF"
+    except RuntimeError:
+        raise
     except Exception as exc:
-        raise RuntimeError("Arquivo PDF inválido ou corrompido.") from exc
-    direct = "\n".join(page.get_text("text") for page in doc)
-    if len(re.sub(r"\s", "", direct)) >= 100:
-        return direct, "Texto do PDF"
-    pages = []
-    for page in doc:
-        pix = page.get_pixmap(matrix=fitz.Matrix(2.4, 2.4), alpha=False)
-        image = Image.open(io.BytesIO(pix.tobytes("png")))
-        pages.append(ocr_image(preprocess_image(image), psm=6))
-    return "\n".join(pages), "OCR do PDF"
+        raise RuntimeError(f"Falha na leitura do PDF digitalizado: {exc}") from exc
 
 
 def tolerant_account_pattern(account: str) -> str:
@@ -684,7 +710,7 @@ def page_update() -> None:
         progress = st.progress(0, text="Preparando leitura…")
         results: list[dict[str, Any]] = []
         for idx, uploaded in enumerate(uploads):
-            progress.progress(idx / len(uploads), text=f"Lendo {uploaded.name}")
+            progress.progress(idx / len(uploads), text=f"Lendo {uploaded.name} (PDF digitalizado: OCR otimizado, limite de 18s por página)…")
             results.extend(process_file(uploaded, accounts))
         progress.progress(1.0, text="Leitura concluída")
         st.session_state["review_rows"] = results
