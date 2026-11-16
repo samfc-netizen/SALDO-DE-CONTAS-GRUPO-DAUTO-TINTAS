@@ -399,20 +399,77 @@ def preprocess_crop(image: Image.Image, box: tuple[int, int, int, int], invert: 
     return crop.filter(ImageFilter.SHARPEN)
 
 
-def ocr_image(image: Image.Image, psm: int = 6, whitelist: str | None = None) -> str:
-    try:
-        import pytesseract
-        config = f"--oem 3 --psm {psm}"
-        if whitelist:
-            config += f" -c tessedit_char_whitelist={whitelist}"
-        try:
-            return pytesseract.image_to_string(image, lang="por+eng", config=config)
-        except pytesseract.TesseractError:
-            return pytesseract.image_to_string(image, lang="eng", config=config)
-    except Exception as exc:
+@st.cache_resource(show_spinner=False)
+def get_tesseract():
+    """Locate the Tesseract executable without depending on pytesseract."""
+    import os
+    import shutil
+    import subprocess
+
+    candidates = [
+        os.environ.get("TESSERACT_CMD"),
+        shutil.which("tesseract"),
+        r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+        r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+        os.path.expandvars(r"%LOCALAPPDATA%\Programs\Tesseract-OCR\tesseract.exe"),
+    ]
+    executable = next((path for path in candidates if path and os.path.isfile(path)), None)
+    if not executable:
         raise RuntimeError(
-            "OCR indisponível. Confirme que tesseract-ocr e tesseract-ocr-por estão no packages.txt."
-        ) from exc
+            "OCR indisponível: o executável Tesseract não foi encontrado. "
+            "No Windows, instale o Tesseract-OCR; na hospedagem, confirme packages.txt."
+        )
+
+    try:
+        check = subprocess.run(
+            [executable, "--list-langs"], capture_output=True, text=True, timeout=10, check=False
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("OCR indisponível: não foi possível iniciar o Tesseract.") from exc
+
+    if check.returncode != 0:
+        detail = (check.stderr or check.stdout or "erro desconhecido").strip().splitlines()[-1]
+        raise RuntimeError(f"OCR indisponível: Tesseract retornou erro ({detail}).")
+    installed = {line.strip() for line in check.stdout.splitlines()[1:] if line.strip()}
+
+    if "por" in installed and "eng" in installed:
+        language = "por+eng"
+    elif "por" in installed:
+        language = "por"
+    elif "eng" in installed:
+        language = "eng"
+    else:
+        raise RuntimeError("OCR indisponível: nenhum idioma por/eng está instalado no Tesseract.")
+    return executable, language
+
+
+def ocr_image(image: Image.Image, psm: int = 6, whitelist: str | None = None) -> str:
+    import subprocess
+
+    try:
+        executable, language = get_tesseract()
+        command = [executable, "stdin", "stdout", "-l", language, "--oem", "3", "--psm", str(psm)]
+        if whitelist:
+            command.extend(["-c", f"tessedit_char_whitelist={whitelist}"])
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG", optimize=False)
+        result = subprocess.run(
+            command,
+            input=buffer.getvalue(),
+            capture_output=True,
+            timeout=25,
+            check=False,
+        )
+        if result.returncode != 0:
+            detail = result.stderr.decode("utf-8", errors="replace").strip().splitlines()
+            raise RuntimeError(f"Tesseract retornou erro: {detail[-1] if detail else result.returncode}")
+        return result.stdout.decode("utf-8", errors="replace")
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("Tempo limite de 25 segundos excedido durante o OCR.") from exc
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(f"Falha durante o OCR: {type(exc).__name__}") from exc
 
 
 def known_match(found: str, accounts: pd.DataFrame, bank: str) -> dict[str, Any] | None:
@@ -495,8 +552,13 @@ def extract_bb(raw: bytes, filename: str, accounts: pd.DataFrame) -> list[dict[s
     # Tesseract dark characters on a light background instead of a complex full screen.
     header_box = (int(width * 0.50), 0, width, min(height, max(80, int(height * 0.23))))
     header = preprocess_crop(original, header_box, invert=True)
-    header_texts = [ocr_image(header, psm=6), ocr_image(header, psm=11)]
+    # One sparse-text pass is normally enough. The second pass is only a fallback,
+    # avoiding two Tesseract processes for every uploaded image.
+    header_texts = [ocr_image(header, psm=11)]
     account, exact = match_bb_account(header_texts, accounts)
+    if not account:
+        header_texts.append(ocr_image(header, psm=6))
+        account, exact = match_bb_account(header_texts, accounts)
 
     full_text = ""
     if not account:
@@ -509,8 +571,11 @@ def extract_bb(raw: bytes, filename: str, accounts: pd.DataFrame) -> list[dict[s
     # the aligned table and sparse footer text used by the Banco do Brasil page.
     footer_box = (0, int(height * 0.52), width, height)
     footer = preprocess_crop(original, footer_box)
-    footer_texts = [ocr_image(footer, psm=6), ocr_image(footer, psm=11)]
+    footer_texts = [ocr_image(footer, psm=6)]
     saldo = final_bb_balance(footer_texts)
+    if saldo is None:
+        footer_texts.append(ocr_image(footer, psm=11))
+        saldo = final_bb_balance(footer_texts)
     if saldo is None:
         if not full_text:
             full_text = ocr_image(preprocess_image(original), psm=6)
@@ -520,47 +585,28 @@ def extract_bb(raw: bytes, filename: str, accounts: pd.DataFrame) -> list[dict[s
     return [result_row(account, filename, "Banco do Brasil", saldo, "Leitura concluída", "Alta" if exact else "Média")]
 
 
-@st.cache_data(show_spinner=False, max_entries=12)
 def extract_pdf_text(raw: bytes) -> tuple[str, str]:
-    """Fast text extraction, with bounded OCR for scanned bank statements.
-
-    PDF pages are rasterized at ~150 dpi rather than 2.4x (~173 dpi), and
-    are passed directly to Tesseract without PNG encoding or extra resizing.
-    """
     try:
         import fitz
-        import pytesseract
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-        with fitz.open(stream=raw, filetype="pdf") as doc:
-            direct = "\n".join(page.get_text("text", sort=True) for page in doc)
-            if len(re.sub(r"\s", "", direct)) >= 100:
-                return direct, "Texto do PDF"
-            if len(doc) > 25:
-                raise RuntimeError("PDF digitalizado com mais de 25 páginas. Divida o documento.")
-            # Rendering is quick and performed before parallel OCR. Keep page order.
-            images = []
-            for page in doc:
-                pix = page.get_pixmap(matrix=fitz.Matrix(1.7, 1.7), colorspace=fitz.csGRAY, alpha=False)
-                images.append(Image.frombytes("L", (pix.width, pix.height), pix.samples))
-        def read_page(item):
-            index, image = item
-            # English model also recognizes digits and Portuguese bank labels.
-            # PSM 6 is suited to the statement's aligned, monospaced blocks.
-            text = pytesseract.image_to_string(
-                image, lang="eng", config="--oem 3 --psm 6", timeout=18
-            )
-            return index, text
-        pages = [""] * len(images)
-        with ThreadPoolExecutor(max_workers=min(2, len(images))) as pool:
-            futures = [pool.submit(read_page, pair) for pair in enumerate(images)]
-            for future in as_completed(futures):
-                index, value = future.result()
-                pages[index] = value
-        return "\n".join(pages), "OCR rápido do PDF"
-    except RuntimeError:
-        raise
+        doc = fitz.open(stream=raw, filetype="pdf")
     except Exception as exc:
-        raise RuntimeError(f"Falha na leitura do PDF digitalizado: {exc}") from exc
+        raise RuntimeError("Arquivo PDF inválido ou corrompido.") from exc
+    pages: list[str] = []
+    used_ocr = False
+    try:
+        for page in doc:
+            direct = page.get_text("text")
+            if len(re.sub(r"\s", "", direct)) >= 40:
+                pages.append(direct)
+                continue
+            # OCR only image-only pages instead of reprocessing the whole PDF.
+            used_ocr = True
+            pix = page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0), alpha=False)
+            image = Image.open(io.BytesIO(pix.tobytes("png")))
+            pages.append(ocr_image(preprocess_image(image), psm=6))
+    finally:
+        doc.close()
+    return "\n".join(pages), "OCR do PDF" if used_ocr else "Texto do PDF"
 
 
 def tolerant_account_pattern(account: str) -> str:
@@ -710,7 +756,7 @@ def page_update() -> None:
         progress = st.progress(0, text="Preparando leitura…")
         results: list[dict[str, Any]] = []
         for idx, uploaded in enumerate(uploads):
-            progress.progress(idx / len(uploads), text=f"Lendo {uploaded.name} (PDF digitalizado: OCR otimizado, limite de 18s por página)…")
+            progress.progress(idx / len(uploads), text=f"Lendo {uploaded.name}")
             results.extend(process_file(uploaded, accounts))
         progress.progress(1.0, text="Leitura concluída")
         st.session_state["review_rows"] = results
