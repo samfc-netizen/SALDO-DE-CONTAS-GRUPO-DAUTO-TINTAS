@@ -159,7 +159,7 @@ def parse_brl(value: Any) -> float | None:
     text = str(value).strip().upper().replace("R$", "").replace(" ", "")
     if not text:
         return None
-    negative = text.endswith("-") or (text.startswith("(") and text.endswith(")"))
+    negative = text.startswith("-") or text.endswith("-") or (text.startswith("(") and text.endswith(")"))
     text = text.strip("()-")
     text = re.sub(r"[^0-9,.-]", "", text)
     if "," in text:
@@ -402,8 +402,8 @@ def preprocess_crop(image: Image.Image, box: tuple[int, int, int, int], invert: 
 def preprocess_pdf_page(image: Image.Image) -> Image.Image:
     """Light treatment for PDF pages, sized for Streamlit Cloud's limited CPU."""
     page = image.convert("L")
-    if page.width > 1250:
-        scale = 1250 / page.width
+    if page.width > 2200:
+        scale = 2200 / page.width
         page = page.resize((1250, int(page.height * scale)), Image.Resampling.LANCZOS)
     page = ImageOps.autocontrast(page, cutoff=1)
     return ImageEnhance.Contrast(page).enhance(1.2)
@@ -461,6 +461,7 @@ def ocr_image(
     timeout_seconds: int = 25,
 ) -> str:
     import subprocess
+    import os
 
     try:
         executable, language = get_tesseract()
@@ -474,6 +475,7 @@ def ocr_image(
         result = subprocess.run(
             command,
             input=buffer.getvalue(),
+            env={**os.environ, "OMP_THREAD_LIMIT": "1"},
             capture_output=True,
             timeout=timeout_seconds,
             check=False,
@@ -619,7 +621,7 @@ def extract_pdf_text(raw: bytes) -> tuple[str, str]:
                 continue
             # OCR only image-only pages instead of reprocessing the whole PDF.
             used_ocr = True
-            pix = page.get_pixmap(matrix=fitz.Matrix(1.6, 1.6), colorspace=fitz.csGRAY, alpha=False)
+            pix = page.get_pixmap(matrix=fitz.Matrix(3, 3), colorspace=fitz.csGRAY, alpha=False)
             image = Image.open(io.BytesIO(pix.tobytes("png")))
             pages.append(
                 ocr_image(
@@ -640,18 +642,49 @@ def tolerant_account_pattern(account: str) -> str:
 
 
 def find_target_balance(block: str) -> float | None:
+    # Read the complete monetary token, never a suffix of a malformed value.
+    pattern = r"[-(]?(?:\d{1,3}(?:\.\d{3})+|\d+),\d{2}[)-]?"
+    candidates = {}
     lines = block.splitlines()
-    for line in lines:
-        normalized = plain(line)
-        has_target = ("SDO" in normalized and "DISP" in normalized and "APLIC" in normalized and "HOJE" in normalized)
-        if has_target:
-            values = re.findall(MONEY_PATTERN, line, flags=re.I)
-            if values:
-                return parse_brl(values[-1])
-    # OCR sometimes breaks the label and amount across two lines.
-    compact = re.sub(r"\s+", " ", plain(block))
-    match = re.search(r"SD[O0].{0,12}DISP.{0,12}APLIC.{0,12}HOJE.{0,20}?(" + MONEY_PATTERN + r")", compact)
-    return parse_brl(match.group(1)) if match else None
+    for idx, line in enumerate(lines):
+        label = plain(line)
+        if all(word in label for word in ("SDO", "DISP", "APLIC", "HOJE")):
+            kind = "target"
+        elif "SALDO DEVEDOR PROVISORIO" in label:
+            kind = "debt"
+        elif "SALDO DISP" in label and "SAQUE" in label:
+            kind = "available"
+        elif "VALOR TOTAL DISP" in label and "SAQUE" in label:
+            kind = "total"
+        elif "LIMITE" in label and "ENCARGOS" in label:
+            kind = "limit"
+        else:
+            continue
+        tail = line.rsplit(":", 1)[-1].strip()
+        if not tail or not re.search(r"\d", tail):
+            tail = lines[idx + 1].strip() if idx + 1 < len(lines) else ""
+        # OCR can insert spaces inside a monetary amount.
+        tail = re.sub(r"(?<=\d)\s+(?=[\d.,])|(?<=[.,])\s+(?=\d)", "", tail)
+        match = re.search(r"(?<![\d.,])(" + pattern + r")\s*$", tail)
+        if match:
+            value = parse_brl(match.group(1))
+            if value is not None:
+                candidates[kind] = -abs(value) if kind == "debt" else value
+    target = candidates.get("target")
+    available = candidates.get("available")
+    if available is None and "total" in candidates:
+        if "limit" in candidates:
+            available = round(candidates["total"] - candidates["limit"], 2)
+        elif not re.search(r"LIMITE.*ENCARGOS", plain(block)):
+            available = candidates["total"]
+    # Conflicting independent readings require manual review, not a guessed balance.
+    if target is not None and available is not None and abs(target - available) > 0.011:
+        return None
+    if target is not None:
+        return target
+    if "debt" in candidates:
+        return candidates["debt"]
+    return available
 
 
 def extract_itau(raw: bytes, filename: str, accounts: pd.DataFrame) -> list[dict[str, Any]]:
