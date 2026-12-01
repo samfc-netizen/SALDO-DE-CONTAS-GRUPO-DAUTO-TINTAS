@@ -2705,7 +2705,8 @@ def main() -> None:
     inject_css()
     with st.sidebar:
         st.markdown(f'<div class="sidebar-brand"><div class="brand-circles"><img class="sidebar-logo-img" src="{LOGO_UNICA}"><img class="sidebar-logo-img" src="{LOGO_DAUTO}"></div><div class="brand-title">Grupo Dauto Tintas</div><div class="brand-subtitle">Controle diário de saldos</div></div>', unsafe_allow_html=True)
-        page = st.radio("Navegação", ["Visão Geral", "Controle de Notas e Oficinas", "Atualizar Saldos", "Fluxo de Caixa", "────────────", "Importar Histórico", "Contas"], label_visibility="collapsed")
+        page = st.radio("Navegação", ["Visão Geral", "Controle de Notas e Oficinas", "Atualizar Saldos"], label_visibility="collapsed")
+        st.markdown('''<a href="https://script.google.com/macros/s/AKfycbxIjzP9b-JEgVzHYsvVtS8Wjj_ObNUronKho-pHU3LMOGrvD0mfiUhBoEqxurZgyaxn/exec" target="_blank" rel="noopener noreferrer" style="display:flex;align-items:center;gap:.65rem;padding:.58rem .72rem;border-radius:10px;color:#F8FAFC;font-weight:700;text-decoration:none;"><span aria-hidden="true">↗</span> Previsão de Despesas</a>''', unsafe_allow_html=True)
         st.divider(); st.caption("Dados armazenados no Google Sheets")
     if page == "Visão Geral": page_dashboard()
     elif page == "Controle de Notas e Oficinas":
@@ -2718,9 +2719,6 @@ def main() -> None:
             use_container_width=True,
         )
     elif page == "Atualizar Saldos": page_update()
-    elif page == "Fluxo de Caixa": page_cashflow()
-    elif page == "Importar Histórico": page_history_import()
-    elif page == "Contas": page_accounts()
     else:
         st.session_state["noop"] = True
         st.info("Selecione uma opção do menu.")
