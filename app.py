@@ -404,7 +404,7 @@ def preprocess_pdf_page(image: Image.Image) -> Image.Image:
     page = image.convert("L")
     if page.width > 2200:
         scale = 2200 / page.width
-        page = page.resize((1250, int(page.height * scale)), Image.Resampling.LANCZOS)
+        page = page.resize((2200, int(page.height * scale)), Image.Resampling.LANCZOS)
     page = ImageOps.autocontrast(page, cutoff=1)
     return ImageEnhance.Contrast(page).enhance(1.2)
 
@@ -621,7 +621,7 @@ def extract_pdf_text(raw: bytes) -> tuple[str, str]:
                 continue
             # OCR only image-only pages instead of reprocessing the whole PDF.
             used_ocr = True
-            pix = page.get_pixmap(matrix=fitz.Matrix(3, 3), colorspace=fitz.csGRAY, alpha=False)
+            pix = page.get_pixmap(matrix=fitz.Matrix(3.5, 3.5), colorspace=fitz.csGRAY, alpha=False)
             image = Image.open(io.BytesIO(pix.tobytes("png")))
             pages.append(
                 ocr_image(
@@ -689,10 +689,11 @@ def find_target_balance(block: str) -> float | None:
 
 def extract_itau(raw: bytes, filename: str, accounts: pd.DataFrame) -> list[dict[str, Any]]:
     text, origin = extract_pdf_text(raw)
+    text = plain(text)
     subset = accounts[accounts["BANCO"].map(plain).str.contains("ITAU", regex=False)].copy()
     positions: list[tuple[int, dict[str, Any]]] = []
     for account in subset.to_dict("records"):
-        match = re.search(tolerant_account_pattern(str(account["CONTA"])), plain(text))
+        match = re.search(r"(?<!\d)" + tolerant_account_pattern(str(account["CONTA"])) + r"(?!\d)", plain(text))
         if match:
             positions.append((match.start(), account))
     positions.sort(key=lambda item: item[0])
@@ -708,6 +709,26 @@ def extract_itau(raw: bytes, filename: str, accounts: pd.DataFrame) -> list[dict
             rows.append(result_row(account, filename, "Itaú", status="Saldo não localizado", confidence="Média", origin=origin))
         else:
             rows.append(result_row(account, filename, "Itaú", saldo, "Leitura concluída", "Alta", origin))
+    # Retry unresolved accounts with an independent page segmentation pass.
+    if any(row["Saldo identificado"] is None for row in rows) and origin == "OCR do PDF":
+        import fitz
+        with fitz.open(stream=raw, filetype="pdf") as doc:
+            retry = []
+            for page in doc:
+                pix = page.get_pixmap(matrix=fitz.Matrix(4, 4), colorspace=fitz.csGRAY, alpha=False)
+                image = Image.open(io.BytesIO(pix.tobytes("png")))
+                retry.append(ocr_image(image, psm=6, fast_language=True, timeout_seconds=60))
+        retry_text = plain("\n".join(retry))
+        headers = list(re.finditer(r"AG[EÊ]NCIA\s*/\s*CONTA\s*:\s*(\d+)\s*/\s*(\d+)\s*-\s*(\d)", retry_text))
+        for i, header in enumerate(headers):
+            key = key_part(header.group(2) + header.group(3))
+            end = headers[i+1].start() if i+1 < len(headers) else len(retry_text)
+            value = find_target_balance(retry_text[header.end():end])
+            if value is None:
+                continue
+            for j, row in enumerate(rows):
+                if row["Saldo identificado"] is None and key_part(row["Conta"]) == key and key_part(row["Agência"]).lstrip("0") == header.group(1).lstrip("0"):
+                    rows[j] = {**row, "Saldo identificado": value, "Salvar": True, "Status": "Leitura concluída", "Confiança": "Média", "Origem": "OCR do PDF - segunda leitura"}
     return rows
 
 
